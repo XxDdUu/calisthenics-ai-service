@@ -1,0 +1,3 @@
+# Preserve directory structure for General Pose model weights.
+# Default general weights live at models/yolov8n-pose.pt (kept unmodified)
+# or optionally at models/general/yolov8n-pose.pt.

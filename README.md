@@ -54,7 +54,10 @@ calisthenics-ai-service/
 │   ├── test_alignment.py
 │   ├── test_planche.py
 │   └── test_api.py
-├── models/                       # Directory for YOLO-Pose model weights
+├── models/                       # Directory for General & specialized Planche YOLO-Pose weights
+├── datasets/planche/             # Side-view Planche COCO-17 dataset layout & planche.yaml
+├── training/                     # Dataset preparation & YOLOv8n-Pose fine-tuning scripts
+├── evaluation/                   # General vs Planche pose benchmark & visualization scripts
 ├── requirements.txt              # Dependency specifications
 ├── Dockerfile                    # Containerization configuration
 └── README.md
@@ -134,6 +137,30 @@ docker build -t calisthenics-ai-service:latest .
 # Run container
 docker run -p 8000:8000 calisthenics-ai-service:latest
 ```
+
+---
+
+## 🎯 Planche-Specific Dual-Model Pose Pipeline
+
+SKY uses two independent COCO-17 YOLOv8n-Pose models routed automatically by exercise type (`app/pose/model_router.py`):
+
+- **General Pose Model** (`models/yolov8n-pose.pt`): Unmodified pretrained model serving Squat, Push-Up, Pull-Up, Front Lever, Handstand, Dips, Muscle-Up, Pike Push-Up, and L-Sit.
+- **Planche Pose Model** (`models/specialized/planche/best.pt`): Fine-tuned model (`imgsz=960`) dedicated to horizontal side-view Planche progressions, paired with an independent anatomical validator (`app/validation/anatomical_validator.py`) that detects Knee/Elbow swaps, Ankle/Wrist swaps, broken limb chains, and temporal jumps without fabricating or blindly swapping coordinates.
+- If `models/specialized/planche/best.pt` has not been trained yet, the router reports `FALLBACK_TO_GENERAL_MODEL` (`PLANCHE_FALLBACK_MODE=fallback`) or `PLANCHE_MODEL_UNAVAILABLE` (`PLANCHE_FALLBACK_MODE=strict`) and never silently pretends the General model is the specialized model.
+
+```bash
+# Validate dataset layout & leakage rules
+.venv/bin/python -m training.prepare_planche_dataset validate --data datasets/planche/planche.yaml
+
+# Dry-run or execute Planche YOLOv8n-Pose fine-tuning
+.venv/bin/python -m training.train_planche --dry-run
+.venv/bin/python -m training.train_planche --data datasets/planche/planche.yaml --imgsz 960 --epochs 100 --batch 16
+
+# Benchmark General vs Fine-Tuned Planche model on held-out test set
+.venv/bin/python -m evaluation.evaluate_planche --data datasets/planche/planche.yaml --output-dir evaluation/results
+```
+
+See [docs/planche_pose_finetuning.md](docs/planche_pose_finetuning.md) for full dataset annotation, training, evaluation, and deployment instructions.
 
 ---
 

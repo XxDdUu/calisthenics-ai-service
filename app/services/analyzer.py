@@ -13,7 +13,16 @@ from app.biomechanics.smoothing import TemporalKeypointSmoother
 from app.core.config import settings
 from app.core.logging_context import get_request_id, set_request_id
 from app.exercises.planche import PlancheAnalyzer
+from app.pose.model_router import (
+    ModelRouteDecision,
+    PoseModelRouter,
+    get_default_model_router,
+)
 from app.pose.yolo_pose import YOLOPoseEstimator
+from app.validation.anatomical_validator import (
+    AnatomicalSequenceValidator,
+    AnatomicalValidator,
+)
 from app.schemas.analysis import (
     ImageAnalysisResponse,
     PlancheAnalysisResult,
@@ -32,8 +41,40 @@ logger = logging.getLogger(__name__)
 class CalisthenicsAnalyzerService:
     """Service orchestrating pose estimation, biomechanics calculation, temporal smoothing, and video stream processing."""
 
-    def __init__(self, pose_estimator: Optional[YOLOPoseEstimator] = None):
-        self.pose_estimator = pose_estimator or YOLOPoseEstimator()
+    def __init__(
+        self,
+        pose_estimator: Optional[YOLOPoseEstimator] = None,
+        model_router: Optional[PoseModelRouter] = None,
+    ):
+        self.model_router = model_router or get_default_model_router()
+        self._custom_estimator_injected = pose_estimator is not None
+        self._default_pose_estimator = (
+            pose_estimator if pose_estimator is not None else self.model_router.general_estimator
+        )
+        self.pose_estimator = self._default_pose_estimator
+        self.anatomical_validator = AnatomicalValidator(
+            conf_threshold=settings.KEYPOINT_CONF_THRESHOLD
+        )
+
+    def _resolve_estimator_for_exercise(
+        self, exercise_type: str
+    ) -> Tuple[Optional[YOLOPoseEstimator], Optional[ModelRouteDecision]]:
+        """
+        Use injected/patched estimator when overridden (e.g. unit test mocks or `__new__`),
+        otherwise route via `PoseModelRouter`.
+        """
+        router_inst = getattr(self, "model_router", None)
+        default_est = getattr(self, "_default_pose_estimator", None)
+        current_est = getattr(self, "pose_estimator", None)
+        if (
+            router_inst is None
+            or getattr(self, "_custom_estimator_injected", False)
+            or current_est is not default_est
+            or "estimate_pose" in getattr(current_est, "__dict__", {})
+        ):
+            return current_est, None
+        decision = router_inst.route(exercise_type)
+        return decision.estimator, decision
 
     def analyze_image(
         self,
@@ -81,8 +122,25 @@ class CalisthenicsAnalyzerService:
                 side_view=side_view
             )
 
-        # 2. Perform Pose Estimation
-        success, pose_kp = self.pose_estimator.estimate_pose(image_np)
+        # 2. Route to Planche Pose Model (or controlled fallback / explicit unavailable)
+        active_estimator, route_decision = self._resolve_estimator_for_exercise(target_stage.name)
+        if active_estimator is None:
+            proc_time = (time.perf_counter() - start_time) * 1000.0
+            msg = (
+                route_decision.message
+                if route_decision is not None
+                else "Specialized Planche pose model is unavailable."
+            )
+            return ImageAnalysisResponse(
+                success=False,
+                message=msg,
+                processing_time_ms=round(proc_time, 2),
+                pose_detected=False,
+                side_view=side_view,
+            )
+
+        # Perform Pose Estimation
+        success, pose_kp = active_estimator.estimate_pose(image_np)
         logger.debug("[ANALYZER] request_id=%s pose_detected=%s detection_conf=%s",
                      rid, success,
                      f"{pose_kp.detection_confidence:.3f}" if (success and pose_kp) else "n/a")
@@ -95,6 +153,20 @@ class CalisthenicsAnalyzerService:
                 processing_time_ms=round(proc_time, 2),
                 pose_detected=False,
                 side_view=side_view
+            )
+
+        # Independent Anatomical Validation (preserves coordinates, confidence, visibility)
+        validator = getattr(self, "anatomical_validator", None) or AnatomicalValidator(
+            conf_threshold=settings.KEYPOINT_CONF_THRESHOLD
+        )
+        anat_res = validator.validate_frame(pose_kp, side_view=side_view)
+        if anat_res.knee_elbow_swap_detected or anat_res.ankle_wrist_swap_detected:
+            logger.warning(
+                "[ANATOMICAL_VALIDATOR] request_id=%s suspicious_swap knee_elbow=%s ankle_wrist=%s uncertain=%s",
+                rid,
+                anat_res.knee_elbow_swap_detected,
+                anat_res.ankle_wrist_swap_detected,
+                anat_res.uncertain_joints,
             )
 
         # 3. Evaluate Biomechanics (explicit side_view branch)
@@ -124,6 +196,10 @@ class CalisthenicsAnalyzerService:
             target_progression=target_stage,
             side_view=side_view
         )
+        if planche_result.debug_info is not None:
+            planche_result.debug_info["anatomical_validation"] = anat_res.to_summary_dict()
+            if route_decision is not None:
+                planche_result.debug_info["model_routing"] = route_decision.to_metadata_dict()
         logger.info(
             "[ANALYZER] request_id=%s form_score=%.1f progression=%s is_valid_hold=%s",
             rid, planche_result.form_score,
@@ -149,7 +225,7 @@ class CalisthenicsAnalyzerService:
                     detection_confidence=pose_kp.detection_confidence
                 )
 
-            annotated = self.pose_estimator.draw_skeleton(
+            annotated = active_estimator.draw_skeleton(
                 image_np=image_np,
                 pose_kp=render_pose,
                 form_score=planche_result.form_score,
@@ -284,6 +360,29 @@ class CalisthenicsAnalyzerService:
         target_stage = parse_progression_stage(target_progression)
         file_size_bytes = len(video_bytes)
 
+        active_estimator, route_decision = self._resolve_estimator_for_exercise(target_stage.name)
+        if active_estimator is None:
+            proc_time = (time.perf_counter() - start_time) * 1000.0
+            msg = (
+                route_decision.message
+                if route_decision is not None
+                else "Specialized Planche pose model is unavailable."
+            )
+            return VideoAnalysisResponse(
+                success=False,
+                message=msg,
+                processing_time_ms=round(proc_time, 2),
+                total_frames=0,
+                fps=0.0,
+                duration_sec=0.0,
+                total_hold_duration_sec=0.0,
+                valid_hold_duration_sec=0.0,
+                peak_form_score=0.0,
+                average_form_score=0.0,
+                primary_progression=target_stage,
+                side_view=side_view,
+            )
+
         # Write video bytes to temp file
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as temp_file:
             temp_file.write(video_bytes)
@@ -319,8 +418,14 @@ class CalisthenicsAnalyzerService:
             sample_interval = max(1, int(original_fps / target_sample_fps))
             effective_sample_fps = round(original_fps / sample_interval, 2)
 
-            # Initialize Temporal Smoother and Hold Detector
+            # Initialize Temporal Smoother, Anatomical Sequence Validator, and Hold Detector
             smoother = TemporalKeypointSmoother(alpha=settings.SMOOTHING_ALPHA)
+            validator = getattr(self, "anatomical_validator", None) or AnatomicalValidator(
+                conf_threshold=settings.KEYPOINT_CONF_THRESHOLD
+            )
+            seq_validator = AnatomicalSequenceValidator(
+                validator=validator, side_view=side_view
+            )
             detector = PlancheHoldDetector(
                 fps=effective_sample_fps,
                 min_hold_duration_sec=settings.MIN_HOLD_DURATION_SEC,
@@ -340,9 +445,10 @@ class CalisthenicsAnalyzerService:
                 if frame_idx % sample_interval == 0:
                     analyzed_frames_count += 1
                     timestamp_sec = frame_idx / original_fps
-                    success_pose, pose_kp = self.pose_estimator.estimate_pose(frame)
+                    success_pose, pose_kp = active_estimator.estimate_pose(frame)
 
                     if success_pose and pose_kp is not None:
+                        seq_validator.step(pose_kp.keypoints, frame_index=frame_idx)
                         # 1. Temporal Smoothing before biomechanical feature calculation
                         smoothed_kps = smoother.smooth(pose_kp.keypoints)
                         smoothed_pose_kp = PoseKeypoints(
@@ -558,7 +664,9 @@ class CalisthenicsAnalyzerService:
                     "target_progression": target_stage.value,
                     "stable_frames_count": summary.stable_frames_count,
                     "potential_frames_count": summary.potential_frames_count,
-                    "aggregated_components": aggregated_components
+                    "aggregated_components": aggregated_components,
+                    "anatomical_validation": seq_validator.summarize(),
+                    "model_routing": route_decision.to_metadata_dict() if route_decision else None,
                 } if debug else None
             )
 

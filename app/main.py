@@ -68,12 +68,15 @@ app.include_router(live_analysis_router, prefix=settings.API_V1_STR)
     summary="Health check endpoint"
 )
 async def health_check():
+    from app.pose.model_router import get_default_model_router
+
     return {
         "status": "healthy",
         "service": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "device": settings.DEVICE,
-        "model": settings.MODEL_PATH
+        "model": settings.MODEL_PATH,
+        "models": get_default_model_router().get_models_status(),
     }
 
 

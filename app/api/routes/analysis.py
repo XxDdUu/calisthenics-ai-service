@@ -15,6 +15,7 @@ from app.services.analyzer import CalisthenicsAnalyzerService
 from app.services.video_pipeline import video_scoring_pipeline
 from app.core.logging_context import set_request_id, get_request_id
 from app.exercises.registry import exercise_registry
+from app.pose.model_router import get_default_model_router
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +319,25 @@ async def get_video_analysis(analysis_id: str) -> VideoScoringResponse:
         )
     return cached
 
+
+
+@router.get(
+    "/models",
+    response_model=Dict[str, Any],
+    summary="Inspect General and Planche pose model routing and weight availability",
+    description="Returns availability and routing behavior for the independent General and specialized Planche YOLOv8-Pose models."
+)
+async def get_pose_models_status() -> Dict[str, Any]:
+    router_inst = get_default_model_router()
+    planche_decision = router_inst.route("PLANCHE")
+    general_decision = router_inst.route("SQUAT")
+    return {
+        "models": router_inst.get_models_status(),
+        "routing": {
+            "planche": planche_decision.to_metadata_dict(),
+            "other_exercises": general_decision.to_metadata_dict(),
+        },
+    }
 
 
 @router.get(

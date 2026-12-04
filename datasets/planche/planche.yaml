@@ -1,0 +1,42 @@
+# Ultralytics YOLOv8-Pose Dataset Configuration for Side-View Planche Estimation
+# Schema: Standard COCO 17 Keypoints (x, y, visibility)
+# Target Skills: Tuck Planche, Advanced Tuck Planche, Straddle Planche,
+#                Full Planche, Planche Lean, Planche Push-up
+# Split Policy: Grouped strictly by video_id or athlete_id (never random frame split)
+
+path: datasets/planche
+train: images/train
+val: images/val
+test: images/test
+
+# Keypoint configuration: 17 keypoints x 3 values (x_norm, y_norm, visibility)
+# Visibility encoding: 0 = unlabeled/absent, 1 = labeled but occluded, 2 = labeled and visible
+kpt_shape: [17, 3]
+
+# Horizontal flip symmetry mapping for COCO 17 keypoints.
+# Ensures anatomical left/right consistency when left-facing vs right-facing
+# horizontal side-view Planche frames are horizontally flipped during augmentation.
+flip_idx: [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]
+
+# Single-class person pose detection
+names:
+  0: person
+
+# Reference COCO-17 Keypoint Index Mapping:
+#   0: nose
+#   1: left_eye
+#   2: right_eye
+#   3: left_ear
+#   4: right_ear
+#   5: left_shoulder
+#   6: right_shoulder
+#   7: left_elbow
+#   8: right_elbow
+#   9: left_wrist
+#  10: right_wrist
+#  11: left_hip
+#  12: right_hip
+#  13: left_knee
+#  14: right_knee
+#  15: left_ankle
+#  16: right_ankle

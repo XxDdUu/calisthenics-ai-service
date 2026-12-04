@@ -13,6 +13,7 @@ from app.biomechanics.squat_counter import SquatRepCounter
 from app.core.config import settings
 from app.pose.tracking import PersonTracker
 from app.schemas.analysis import KeypointData
+from app.validation.anatomical_validator import AnatomicalSequenceValidator
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +60,11 @@ class LiveSession:
             self.push_up_counter = PushUpRepCounter()
         return self.push_up_counter
 
-    # Multi-person tracker, Scoring engine, Feedback engine
+    # Multi-person tracker, Scoring engine, Feedback engine, Anatomical sequence validator
     tracker: PersonTracker = field(default_factory=PersonTracker)
     scoring_engine: ExerciseScoringEngine = field(default_factory=ExerciseScoringEngine)
     feedback_engine: FeedbackEngine = field(default_factory=FeedbackEngine)
+    anatomical_validator: AnatomicalSequenceValidator = field(default_factory=AnatomicalSequenceValidator)
 
     # Session statistics
     score_history: List[float] = field(default_factory=list)
@@ -152,6 +154,7 @@ class LiveSession:
         self.tracker.reset()
         self.scoring_engine.reset()
         self.feedback_engine.reset()
+        self.anatomical_validator.reset()
         if self.squat_counter is not None:
             self.squat_counter.reset()
         if self.push_up_counter is not None:

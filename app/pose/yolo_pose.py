@@ -134,8 +134,17 @@ def _resolve_model_path(model_path: str) -> str:
     if os.path.exists(model_path):
         return os.path.abspath(model_path)
 
-    # Check in models/ directory relative to project root
+    # Check relative to project root first (e.g. models/specialized/planche/best.pt)
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    root_rel_file = os.path.join(project_root, model_path)
+    if os.path.exists(root_rel_file):
+        return root_rel_file
+
+    # Check in models/general/ and models/ directories relative to project root
+    general_dir_file = os.path.join(project_root, "models", "general", os.path.basename(model_path))
+    if os.path.exists(general_dir_file):
+        return general_dir_file
+
     models_dir_file = os.path.join(project_root, "models", os.path.basename(model_path))
     if os.path.exists(models_dir_file):
         return models_dir_file
@@ -146,10 +155,16 @@ def _resolve_model_path(model_path: str) -> str:
 class YOLOPoseEstimator:
     """Wrapper around Ultralytics YOLO-Pose model for keypoint extraction."""
 
-    def __init__(self, model_path: Optional[str] = None, device: Optional[str] = None):
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        device: Optional[str] = None,
+        imgsz: Optional[int] = None,
+    ):
         self.model_path = model_path or settings.MODEL_PATH
         self.resolved_model_path = _resolve_model_path(self.model_path)
         self.device = _resolve_device(device)
+        self.imgsz = imgsz
         self.conf_threshold = settings.CONFIDENCE_THRESHOLD
         self.keypoint_conf_threshold = settings.KEYPOINT_CONF_THRESHOLD
         self.model = None
@@ -310,12 +325,14 @@ class YOLOPoseEstimator:
 
         try:
             _t0 = time.perf_counter()
-            results = self.model(
-                image_np,
-                conf=self.conf_threshold,
-                device=self.device,
-                verbose=False
-            )
+            infer_kwargs: Dict[str, Any] = {
+                "conf": self.conf_threshold,
+                "device": self.device,
+                "verbose": False,
+            }
+            if getattr(self, "imgsz", None) is not None:
+                infer_kwargs["imgsz"] = int(self.imgsz)
+            results = self.model(image_np, **infer_kwargs)
             t_inference_ms = (time.perf_counter() - _t0) * 1000.0
             logger.debug("[TIMING] request_id=%s stage=yolo_inference duration_ms=%.2f", rid, t_inference_ms)
             logger.debug("[YOLO] request_id=%s inference_ms=%.1f image_shape=%dx%d", rid, t_inference_ms, img_w, img_h)

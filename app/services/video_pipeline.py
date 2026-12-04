@@ -18,8 +18,17 @@ from app.biomechanics.feedback_engine import FeedbackEngine
 from app.biomechanics.scoring_engine import ExerciseScoringEngine
 from app.biomechanics.smoothing import TemporalKeypointSmoother
 from app.exercises.registry import exercise_registry
+from app.pose.model_router import (
+    ModelRouteDecision,
+    PoseModelRouter,
+    get_default_model_router,
+)
 from app.pose.tracking import PersonTracker
 from app.pose.yolo_pose import COCO_KEYPOINTS, YOLOPoseEstimator
+from app.validation.anatomical_validator import (
+    AnatomicalSequenceValidator,
+    AnatomicalValidator,
+)
 from app.schemas.analysis import (
     CameraQualityAssessment,
     IssueSeverity,
@@ -150,13 +159,38 @@ class VideoScoringPipeline:
     - H.264 MP4 encoding with audio preservation (via FFmpeg/OpenCV)
     """
 
-    def __init__(self, pose_estimator: Optional[YOLOPoseEstimator] = None):
-        self.pose_estimator = pose_estimator or YOLOPoseEstimator()
+    def __init__(
+        self,
+        pose_estimator: Optional[YOLOPoseEstimator] = None,
+        model_router: Optional[PoseModelRouter] = None,
+    ):
+        self.model_router = model_router or get_default_model_router()
+        self._custom_estimator_injected = pose_estimator is not None
+        self._default_pose_estimator = (
+            pose_estimator if pose_estimator is not None else self.model_router.general_estimator
+        )
+        self.pose_estimator = self._default_pose_estimator
         self.temp_dir = settings.TEMP_DIR
         os.makedirs(self.temp_dir, exist_ok=True)
         # In-memory storage for recently generated analyses
         self._analysis_cache: Dict[str, VideoScoringResponse] = {}
         self._video_path_cache: Dict[str, str] = {}
+
+    def _resolve_estimator_for_exercise(
+        self, exercise_type: str
+    ) -> Tuple[Optional[YOLOPoseEstimator], Optional[ModelRouteDecision]]:
+        router_inst = getattr(self, "model_router", None)
+        default_est = getattr(self, "_default_pose_estimator", None)
+        current_est = getattr(self, "pose_estimator", None)
+        if (
+            router_inst is None
+            or getattr(self, "_custom_estimator_injected", False)
+            or current_est is not default_est
+            or "estimate_pose" in getattr(current_est, "__dict__", {})
+        ):
+            return current_est, None
+        decision = router_inst.route(exercise_type)
+        return decision.estimator, decision
 
     def get_cached_analysis(self, analysis_id: str) -> Optional[VideoScoringResponse]:
         return self._analysis_cache.get(analysis_id)
@@ -281,6 +315,32 @@ class VideoScoringPipeline:
                     duration_ms=duration_ms,
                 )
 
+            active_estimator, route_decision = self._resolve_estimator_for_exercise(
+                exercise_name or resolved_exercise_name
+            )
+            if active_estimator is None:
+                cap.release()
+                msg = (
+                    route_decision.message
+                    if route_decision is not None
+                    else "Specialized Planche pose model is unavailable."
+                )
+                return self._create_failed_response(
+                    aid=aid,
+                    exercise_name=resolved_exercise_name,
+                    exercise_id=exercise_id,
+                    status="MODEL_UNAVAILABLE",
+                    message=msg,
+                    width=width,
+                    height=height,
+                    fps=round(original_fps, 2),
+                    duration_ms=duration_ms,
+                    metrics={
+                        "schemaVersion": SCHEMA_VERSION,
+                        "modelRouting": route_decision.to_metadata_dict() if route_decision else None,
+                    },
+                )
+
             # Sampling configuration
             clamped_sample_fps = max(1, min(60, int(sample_fps)))
             step = max(1, int(round(original_fps / clamped_sample_fps)))
@@ -293,6 +353,10 @@ class VideoScoringPipeline:
 
             tracker = PersonTracker()
             smoother = TemporalKeypointSmoother(alpha=settings.SMOOTHING_ALPHA)
+            seq_validator = AnatomicalSequenceValidator(
+                validator=AnatomicalValidator(conf_threshold=confidence_threshold),
+                side_view=side_view,
+            )
             logger.info(
                 "[VIDEO_PIPELINE] aid=%s resolved analyzer=%s step=%d effective_sample_fps=%.2f",
                 aid, resolved_exercise_name, step, effective_sample_fps
@@ -315,7 +379,7 @@ class VideoScoringPipeline:
 
                 timestamp_ms = int(round((frame_idx / original_fps) * 1000.0))
                 now_sec = frame_idx / original_fps
-                success_pose, pose_kp = self.pose_estimator.estimate_pose(frame, tracker=tracker)
+                success_pose, pose_kp = active_estimator.estimate_pose(frame, tracker=tracker)
 
                 if success_pose and pose_kp is not None and pose_kp.keypoints:
                     # Preserve all keypoints while synchronizing visibility with caller confidence_threshold
@@ -335,6 +399,7 @@ class VideoScoringPipeline:
                             visible=bool(finite_ok and kp_val.visible and conf_val >= confidence_threshold),
                         )
 
+                    seq_validator.step(raw_kps, frame_index=frame_idx)
                     smoothed_kps = smoother.smooth(raw_kps)
 
                     # Extract 17 COCO keypoints (normalized 0-1) from smoothed keypoints
@@ -382,6 +447,7 @@ class VideoScoringPipeline:
                     })
                 else:
                     smoother.reset()
+                    seq_validator.step(None, frame_index=frame_idx)
                     frame_samples.append({
                         "frame_index": frame_idx,
                         "timestamp_ms": timestamp_ms,
@@ -509,6 +575,10 @@ class VideoScoringPipeline:
                     original_fps=original_fps,
                     duration_ms=duration_ms,
                 )
+
+            if route_decision is not None:
+                response.metrics["modelRouting"] = route_decision.to_metadata_dict()
+            response.metrics["anatomicalValidation"] = seq_validator.summarize()
 
             # Pass 2: Render skeleton only for COMPLETED analyses
             annotated_ok = False

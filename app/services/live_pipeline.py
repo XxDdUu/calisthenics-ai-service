@@ -9,6 +9,11 @@ import numpy as np
 from app.core.config import settings
 from app.core.logging_context import get_request_id, set_request_id
 from app.exercises.registry import exercise_registry
+from app.pose.model_router import (
+    ModelRouteDecision,
+    PoseModelRouter,
+    get_default_model_router,
+)
 from app.pose.yolo_pose import (
     COCO_KEYPOINTS,
     SKELETON_CONNECTIONS,
@@ -52,8 +57,33 @@ class LiveAnalysisPipeline:
     Temporal Smoothing -> Form Evaluation & Feedback -> Response.
     """
 
-    def __init__(self, pose_estimator: Optional[YOLOPoseEstimator] = None):
-        self.pose_estimator = pose_estimator or YOLOPoseEstimator()
+    def __init__(
+        self,
+        pose_estimator: Optional[YOLOPoseEstimator] = None,
+        model_router: Optional[PoseModelRouter] = None,
+    ):
+        self.model_router = model_router or get_default_model_router()
+        self._custom_estimator_injected = pose_estimator is not None
+        self._default_pose_estimator = (
+            pose_estimator if pose_estimator is not None else self.model_router.general_estimator
+        )
+        self.pose_estimator = self._default_pose_estimator
+
+    def _resolve_estimator_for_exercise(
+        self, exercise_type: str
+    ) -> Tuple[Optional[YOLOPoseEstimator], Optional[ModelRouteDecision]]:
+        router_inst = getattr(self, "model_router", None)
+        default_est = getattr(self, "_default_pose_estimator", None)
+        current_est = getattr(self, "pose_estimator", None)
+        if (
+            router_inst is None
+            or getattr(self, "_custom_estimator_injected", False)
+            or current_est is not default_est
+            or "estimate_pose" in getattr(current_est, "__dict__", {})
+        ):
+            return current_est, None
+        decision = router_inst.route(exercise_type)
+        return decision.estimator, decision
 
     def process_frame(
         self,
@@ -149,9 +179,42 @@ class LiveAnalysisPipeline:
         )
         session.touch()
 
-        # 3. YOLOv8 Pose Estimation (with athlete tracking persistence)
+        # 3. Exercise-Aware Model Routing & YOLOv8 Pose Estimation
+        active_estimator, route_decision = self._resolve_estimator_for_exercise(exercise)
+        if active_estimator is None:
+            t_total_ms = (time.perf_counter() - t_pipeline_start) * 1000.0
+            msg = (
+                route_decision.message
+                if route_decision is not None
+                else "Specialized Planche pose model is unavailable."
+            )
+            return LiveAnalysisResponse(
+                status=LiveAnalysisStatus.NO_PERSON_DETECTED,
+                exercise=exercise,
+                timestamp=timestamp_ms,
+                frame_sequence=frame_sequence,
+                pose_detected=False,
+                confidence=0.0,
+                score=None,
+                feedback=[
+                    LiveFeedbackItem(
+                        code="MODEL_UNAVAILABLE",
+                        message=msg,
+                        severity=FeedbackSeverity.ERROR,
+                    )
+                ],
+                timing=LiveTiming(
+                    preprocessing_ms=round(t_pre_ms, 2),
+                    inference_ms=0.0,
+                    analysis_ms=0.0,
+                    total_ms=round(t_total_ms, 2),
+                ),
+                session_id=session.session_id,
+                session_summary=session.get_session_summary(),
+            )
+
         t_infer_start = time.perf_counter()
-        success, pose_kp = self.pose_estimator.estimate_pose(image_np, tracker=session.tracker)
+        success, pose_kp = active_estimator.estimate_pose(image_np, tracker=session.tracker)
         t_infer_ms = (time.perf_counter() - t_infer_start) * 1000.0
 
         if not success or pose_kp is None or not pose_kp.keypoints:
@@ -189,6 +252,17 @@ class LiveAnalysisPipeline:
         # 4. Pose Landmark Extraction & Coordinate Mapping
         t_analysis_start = time.perf_counter()
         raw_keypoints = pose_kp.keypoints
+        session.anatomical_validator.side_view = side_view
+        anat_res = session.anatomical_validator.step(raw_keypoints, frame_index=frame_sequence)
+        if anat_res.knee_elbow_swap_detected or anat_res.ankle_wrist_swap_detected:
+            logger.warning(
+                "[LIVE_ANATOMICAL_VALIDATOR] request_id=%s exercise=%s knee_elbow_swap=%s ankle_wrist_swap=%s uncertain=%s",
+                rid,
+                exercise,
+                anat_res.knee_elbow_swap_detected,
+                anat_res.ankle_wrist_swap_detected,
+                anat_res.uncertain_joints,
+            )
         landmarks_list: List[LandmarkItem] = []
 
         for name, kp in raw_keypoints.items():

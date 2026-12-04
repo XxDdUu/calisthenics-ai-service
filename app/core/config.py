@@ -10,6 +10,13 @@ class Settings(BaseSettings):
     
     # Model Configuration
     MODEL_PATH: str = os.getenv("MODEL_PATH", "yolov8n-pose.pt")
+    GENERAL_MODEL_PATH: str = os.getenv("GENERAL_MODEL_PATH", "")
+    PLANCHE_MODEL_PATH: str = os.getenv("PLANCHE_MODEL_PATH", "models/specialized/planche/best.pt")
+    PLANCHE_IMGSZ: int = int(os.getenv("PLANCHE_IMGSZ", "960"))
+    # Routing behavior when Planche weights are unavailable:
+    #   "fallback" -> controlled fallback to General model with explicit FALLBACK_TO_GENERAL_MODEL status
+    #   "strict"   -> explicit PLANCHE_MODEL_UNAVAILABLE status (no inference fallback)
+    PLANCHE_FALLBACK_MODE: str = os.getenv("PLANCHE_FALLBACK_MODE", "fallback")
     CONFIDENCE_THRESHOLD: float = float(os.getenv("CONFIDENCE_THRESHOLD", "0.25"))
     KEYPOINT_CONF_THRESHOLD: float = float(os.getenv("KEYPOINT_CONF_THRESHOLD", "0.25"))
     DEVICE: str = os.getenv("DEVICE", "cpu")
