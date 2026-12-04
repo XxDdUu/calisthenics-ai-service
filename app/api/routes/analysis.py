@@ -4,7 +4,9 @@ import uuid
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
+from app.core.config import settings
 from app.schemas.analysis import (
     ImageAnalysisResponse,
     VideoAnalysisResponse,
@@ -238,23 +240,44 @@ async def score_video(
             detail="File provided is not a supported video format."
         )
 
+    os.makedirs(video_scoring_pipeline.temp_dir, exist_ok=True)
+    ext = os.path.splitext(filename)[1] or ".mp4"
+    temp_upload_path = os.path.join(video_scoring_pipeline.temp_dir, f"upload_{uuid.uuid4()}{ext}")
+    max_bytes = max(1, int(settings.MAX_UPLOAD_SIZE_MB)) * 1024 * 1024
+    chunk_size = 1024 * 1024
+
     try:
-        content = await file.read()
-        if len(content) == 0:
+        total_bytes = 0
+        with open(temp_upload_path, "wb") as out_file:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Video file exceeds maximum allowed size of {settings.MAX_UPLOAD_SIZE_MB} MB."
+                    )
+                out_file.write(chunk)
+
+        if total_bytes == 0:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Empty video file uploaded."
             )
 
         chosen_exercise = (exercise or progression or "PLANCHE").strip()
-        response = video_scoring_pipeline.process_video(
-            video_bytes=content,
+        response = await run_in_threadpool(
+            video_scoring_pipeline.process_video,
+            video_bytes=None,
             exercise_name=chosen_exercise,
             exercise_id=exercise_id,
             sample_fps=sample_fps,
             confidence_threshold=confidence_threshold,
             side_view=side_view,
-            analysis_id=analysis_id
+            analysis_id=analysis_id,
+            video_path=temp_upload_path,
         )
         return response
 
@@ -266,6 +289,13 @@ async def score_video(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to process video scoring: {str(e)}"
         )
+    finally:
+        await file.close()
+        if os.path.exists(temp_upload_path):
+            try:
+                os.remove(temp_upload_path)
+            except OSError:
+                pass
 
 
 @router.get(

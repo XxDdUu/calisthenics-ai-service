@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     
     # Storage & Outputs
     TEMP_DIR: str = os.getenv("TEMP_DIR", "/tmp/calisthenics_ai")
-    MAX_UPLOAD_SIZE_MB: int = 50
+    MAX_UPLOAD_SIZE_MB: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "100"))
     
     # CORS Configuration
     CORS_ORIGINS: List[str] = ["*"]

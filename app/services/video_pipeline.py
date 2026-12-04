@@ -49,7 +49,8 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = "1.0"
 MAX_VIDEO_DURATION_SEC = 600.0
 MAX_VIDEO_FRAMES = 36000
-MAX_CACHE_ENTRIES = 200
+MAX_CACHE_ENTRIES = 30
+STALE_TEMP_FILE_AGE_SEC = 3600.0
 
 _NON_VIDEO_MAGIC_PREFIXES = (
     b"\x89PNG\r\n\x1a\n",
@@ -64,18 +65,15 @@ _NON_VIDEO_MAGIC_PREFIXES = (
 )
 
 
-def validate_video_bytes(
-    video_bytes: Optional[bytes],
+def _validate_video_header(
+    head: bytes,
+    size: int,
     max_size_mb: Optional[int] = None,
 ) -> Tuple[bool, str]:
-    """
-    Validate raw uploaded video bytes for emptiness, size limits, and container magic headers.
-    Returns (is_valid, error_message).
-    """
-    if not video_bytes or not isinstance(video_bytes, (bytes, bytearray)):
+    """Validate uploaded video size bounds and container magic headers from leading bytes."""
+    if size <= 0:
         return False, "Empty video file uploaded."
 
-    size = len(video_bytes)
     if size < 32:
         return False, "Video payload is too small or truncated to be a valid video."
 
@@ -84,8 +82,7 @@ def validate_video_bytes(
     if size > max_bytes:
         return False, f"Video file exceeds maximum allowed size of {limit_mb} MB."
 
-    head = bytes(video_bytes[:32])
-    head_lower = head.lstrip().lower()
+    head_lower = head[:64].lstrip().lower()
     for bad_prefix in _NON_VIDEO_MAGIC_PREFIXES:
         if head.startswith(bad_prefix) or head_lower.startswith(bad_prefix.lower()):
             return False, "Uploaded file is not a valid video format."
@@ -102,12 +99,47 @@ def validate_video_bytes(
     is_mpeg_annex_b = head[:4] in (
         b"\x00\x00\x00\x01", b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"
     ) or head[:3] == b"\x00\x00\x01"
-    is_mpeg_ts = len(video_bytes) >= 376 and video_bytes[0] == 0x47 and video_bytes[188] == 0x47
+    is_mpeg_ts = size >= 376 and len(head) >= 189 and head[0] == 0x47 and head[188] == 0x47
 
     if not any((is_mp4_mov, is_avi, is_mkv_webm, is_flv, is_asf_wmv, is_ogg, is_mpeg_annex_b, is_mpeg_ts)):
         return False, "Unsupported or corrupted video container format."
 
     return True, ""
+
+
+def validate_video_bytes(
+    video_bytes: Optional[bytes],
+    max_size_mb: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """
+    Validate raw uploaded video bytes for emptiness, size limits, and container magic headers.
+    Returns (is_valid, error_message).
+    """
+    if not video_bytes or not isinstance(video_bytes, (bytes, bytearray)):
+        return False, "Empty video file uploaded."
+
+    return _validate_video_header(bytes(video_bytes[:512]), len(video_bytes), max_size_mb=max_size_mb)
+
+
+def validate_video_file(
+    file_path: Optional[str],
+    max_size_mb: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """
+    Validate a video file on disk without loading its full payload into memory.
+    Returns (is_valid, error_message).
+    """
+    if not file_path or not os.path.exists(file_path):
+        return False, "Empty video file uploaded."
+
+    try:
+        size = os.path.getsize(file_path)
+        with open(file_path, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return False, "Unable to read uploaded video file."
+
+    return _validate_video_header(head, size, max_size_mb=max_size_mb)
 
 
 def _round_optional(val: Optional[float], digits: int = 1) -> Optional[float]:
@@ -205,15 +237,31 @@ class VideoScoringPipeline:
             return fallback
         return None
 
+    def _cleanup_stale_temp_files(self) -> None:
+        now = time.time()
+        try:
+            for name in os.listdir(self.temp_dir):
+                if not name.startswith(("input_", "upload_", "raw_annotated_")):
+                    continue
+                full_path = os.path.join(self.temp_dir, name)
+                try:
+                    if os.path.isfile(full_path) and (now - os.path.getmtime(full_path)) > STALE_TEMP_FILE_AGE_SEC:
+                        os.remove(full_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def process_video(
         self,
-        video_bytes: bytes,
+        video_bytes: Optional[bytes] = None,
         exercise_name: Optional[str] = None,
         exercise_id: Optional[Any] = None,
         sample_fps: int = 10,
         confidence_threshold: float = 0.25,
         side_view: bool = False,
         analysis_id: Optional[str] = None,
+        video_path: Optional[str] = None,
     ) -> VideoScoringResponse:
         """Process video and generate annotated MP4 + scoring results."""
         start_time = time.perf_counter()
@@ -221,18 +269,25 @@ class VideoScoringPipeline:
         rid = aid[:8]
         set_request_id(rid)
 
+        self._cleanup_stale_temp_files()
         analyzer = exercise_registry.get_analyzer(exercise_name)
         resolved_exercise_name = analyzer.name
 
+        if video_path is not None:
+            payload_size = os.path.getsize(video_path) if os.path.exists(video_path) else 0
+            bytes_ok, validation_err = validate_video_file(video_path)
+        else:
+            payload_size = len(video_bytes) if video_bytes else 0
+            bytes_ok, validation_err = validate_video_bytes(video_bytes)
+
         logger.info(
             "[VIDEO_PIPELINE] Starting video analysis aid=%s exercise=%s resolved=%s sample_fps=%d bytes=%d",
-            aid, exercise_name, resolved_exercise_name, sample_fps, len(video_bytes) if video_bytes else 0
+            aid, exercise_name, resolved_exercise_name, sample_fps, payload_size
         )
 
-        # 0. Raw bytes & container header validation
-        bytes_ok, validation_err = validate_video_bytes(video_bytes)
+        # 0. Container header & size validation
         if not bytes_ok:
-            logger.warning("[VIDEO_PIPELINE] aid=%s invalid video bytes: %s", aid, validation_err)
+            logger.warning("[VIDEO_PIPELINE] aid=%s invalid video payload: %s", aid, validation_err)
             return self._create_failed_response(
                 aid=aid,
                 exercise_name=resolved_exercise_name,
@@ -241,12 +296,14 @@ class VideoScoringPipeline:
                 message=validation_err,
             )
 
-        input_path = os.path.join(self.temp_dir, f"input_{aid}.mp4")
+        owns_input_path = video_path is None
+        input_path = video_path if video_path is not None else os.path.join(self.temp_dir, f"input_{aid}.mp4")
         raw_annotated_path = os.path.join(self.temp_dir, f"raw_annotated_{aid}.mp4")
         final_annotated_path = os.path.join(self.temp_dir, f"annotated_{aid}.mp4")
 
-        with open(input_path, "wb") as f:
-            f.write(video_bytes)
+        if owns_input_path:
+            with open(input_path, "wb") as f:
+                f.write(video_bytes)  # type: ignore[arg-type]
 
         try:
             cap = cv2.VideoCapture(input_path)
@@ -610,7 +667,7 @@ class VideoScoringPipeline:
 
         finally:
             # Clean up raw temporary files
-            if os.path.exists(input_path):
+            if owns_input_path and os.path.exists(input_path):
                 try:
                     os.remove(input_path)
                 except OSError:
